@@ -7,8 +7,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parent
 ENTRIES = ('一键替换.cmd', '一键恢复.cmd', '校验替换.cmd', '选择游戏目录.cmd')
 RUNTIME_FILES = ('replace_art.py', 'requirements.txt', *ENTRIES)
-SOURCE_FILES = (*RUNTIME_FILES, 'README.md', '.gitignore', 'build_release.py',
-                'tests/test_resource_recovery.py')
+SOURCE_FILES = (*RUNTIME_FILES, 'README.md', '.gitignore', 'build_release.py')
 # Compiler intermediates and Python caches are not runtime dependencies.
 BUILD_SUFFIXES = {'.pyc', '.pyo', '.iobj', '.ipdb', '.pdb', '.obj', '.exp', '.lib'}
 # The tool processes Unity texture bytes, not AVIF/WebP, fonts, ICC profiles or Tk.
@@ -84,5 +83,5 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=ROOT / 'dist')
     args = parser.parse_args()
-    build(args.output / '日服替换小开关-源码.zip', portable=False)
-    build(args.output / '日服替换小开关-精简版.zip', portable=True)
+    build(args.output / 'Stella-Sora-Switch-Source.zip', portable=False)
+    build(args.output / 'Stella-Sora-Switch-Portable.zip', portable=True)

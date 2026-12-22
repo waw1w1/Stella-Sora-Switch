@@ -9,4 +9,5 @@ MEMORY.md
 
 settings.json
 dist/
+tests/
 *.zip

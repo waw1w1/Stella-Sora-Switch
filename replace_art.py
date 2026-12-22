@@ -33,6 +33,7 @@ COVER_TEXTURE = re.compile(r'^assets/assetbundles/ui_gachacover/cover_\d+/(?:spr
 UI_ART = {'ui_big_sprites.unity3d': re.compile(r'^assets/assetbundles/ui/big_sprites/zs_startowerhandbook_entrance\d+\.png$')}
 HASH_CACHE = {}
 PERSISTENT_HASHES = None
+RECOVERY_HASHES = {}
 FORCE_FULL_HASHES = False
 HASH_STATS = collections.Counter()
 WINDOWS_API = None
@@ -129,17 +130,22 @@ def windows_file_signature(path):
         kernel.CloseHandle(handle)
 
 
-def load_hash_cache(full=False):
-    global PERSISTENT_HASHES, FORCE_FULL_HASHES
-    HASH_CACHE.clear()
-    HASH_STATS.clear()
-    FORCE_FULL_HASHES = full
-    PERSISTENT_HASHES = {}
+def recovery_checksum(records):
+    payload = json.dumps(records, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(payload).hexdigest()
+
+
+def read_hash_cache(file, *, recovery=False):
     try:
-        data = json.loads((ROOT / '.work/file-hashes.json').read_text(encoding='utf-8'))
+        data = json.loads(file.read_bytes())
         if data['version'] != 1 or not isinstance(data['files'], dict):
-            return
+            return {}
+        if recovery and data.get('checksum') != recovery_checksum(data['files']):
+            return {}
+        records = {}
         for path, entry in data['files'].items():
+            if not isinstance(entry, list) or len(entry) != 2:
+                continue
             signature, hashes = entry
             if (not isinstance(signature, list) or len(signature) != 6
                     or not all(isinstance(n, int) for n in signature)
@@ -148,9 +154,20 @@ def load_hash_cache(full=False):
                            or not re.fullmatch('[0-9a-f]{' + str(64 if name == 'sha256' else 32) + '}', value)
                            for name, value in hashes.items())):
                 continue
-            PERSISTENT_HASHES[path] = entry
+            records[path] = entry
+        return records
     except (OSError, ValueError, KeyError, TypeError):
-        PERSISTENT_HASHES = {}
+        return {}
+
+
+def load_hash_cache(full=False, for_restore=False):
+    global PERSISTENT_HASHES, RECOVERY_HASHES, FORCE_FULL_HASHES
+    HASH_CACHE.clear()
+    HASH_STATS.clear()
+    FORCE_FULL_HASHES = full
+    PERSISTENT_HASHES = read_hash_cache(ROOT / '.work/file-hashes.json')
+    RECOVERY_HASHES = (read_hash_cache(ROOT / 'backups/restore-hashes.json', recovery=True)
+                       if for_restore and not full else {})
 
 
 def remember_hashes(key, hashes):
@@ -165,13 +182,24 @@ def remember_hashes(key, hashes):
         PERSISTENT_HASHES[key[0]] = [list(key[1:]), hashes]
 
 
-def save_hash_cache():
-    if PERSISTENT_HASHES is not None:
-        try:
-            save_json(ROOT / '.work/file-hashes.json', {'version': 1, 'files': PERSISTENT_HASHES}, compact=True)
-        except OSError as exc:
-            # Cache failure must never turn a successful switch into rollback.
-            print('校验缓存未能保存，下次将重新读取文件：' + str(exc), flush=True)
+def save_hash_cache(recovery_root=None):
+    if PERSISTENT_HASHES is None:
+        return
+    try:
+        file = ROOT / '.work/file-hashes.json'
+        data = {'version': 1, 'files': PERSISTENT_HASHES}
+        if recovery_root is not None:
+            # Keep the evidence needed for undo alongside its backups. A reset
+            # of the disposable planning cache must not force a full game read.
+            file = ROOT / 'backups/restore-hashes.json'
+            prefixes = tuple(os.path.join(os.path.normcase(os.path.abspath(p)), '')
+                             for p in (recovery_root, ROOT / 'backups/objects'))
+            records = {p: entry for p, entry in PERSISTENT_HASHES.items() if p.startswith(prefixes)}
+            data.update(files=records, checksum=recovery_checksum(records))
+        save_json(file, data, compact=True)
+    except (OSError, ValueError) as exc:
+        # Cache failure must never turn a successful switch into rollback.
+        print('校验缓存未能保存，下次将重新读取文件：' + str(exc), flush=True)
 
 
 def hash_key(path):
@@ -195,12 +223,16 @@ def file_digest(path, algorithm):
     # A live writer may defer Windows timestamp updates until close. Without
     # ChangeTime, don't even reuse an earlier in-process content check.
     hashes = HASH_CACHE.get(key, {}) if os.name != 'nt' or key[-1] is not None else {}
-    if not hashes and not FORCE_FULL_HASHES and PERSISTENT_HASHES is not None and key[-1] is not None:
-        saved = PERSISTENT_HASHES.get(key[0])
-        if saved and saved[0] == list(key[1:]):
-            hashes = dict(saved[1])
-            with HASH_STATS_LOCK:
-                HASH_STATS['reused'] += 1
+    if algorithm not in hashes and not FORCE_FULL_HASHES and PERSISTENT_HASHES is not None and key[-1] is not None:
+        signature = list(key[1:])
+        for records in (PERSISTENT_HASHES, RECOVERY_HASHES):
+            saved = records.get(key[0])
+            if saved and saved[0] == signature:
+                hashes.update(saved[1])
+                if algorithm in hashes:
+                    with HASH_STATS_LOCK:
+                        HASH_STATS['reused'] += 1
+                    break
     if algorithm not in hashes:
         with path.open('rb') as f:
             h = hashlib.file_digest(f, algorithm)
@@ -226,26 +258,31 @@ def verified_move(src, dst, expected):
         PERSISTENT_HASHES.pop(os.path.normcase(os.path.abspath(src)), None)
 
 
+def slot_prefix(rel):
+    return '.art-switch/' + hashlib.sha256(rel.replace('\\', '/').encode('utf-8')).hexdigest() + '.'
+
+
 def switch_slot(cn, rel, kind):
     safe(cn, rel)
-    key = hashlib.sha256(rel.replace('\\', '/').encode('utf-8')).hexdigest()
-    return safe(cn, '.art-switch/' + key + '.' + kind)
+    return safe(cn, slot_prefix(rel) + kind)
 
 
 def restore_entry(cn, entry):
+    # Resolve the live path again at the point of mutation, and each slot
+    # independently, including when recovering an interrupted switch.
     target = safe(cn, entry['path'])
+    prefix = slot_prefix(entry['path'])
     original_sha = entry['original']
-    parked = switch_slot(cn, entry['path'], 'original')
-    patched = switch_slot(cn, entry['path'], 'patched')
     if original_sha:
         # Validate the return source before taking the live file away.
-        use_parked = (entry.get('switch') and parked.is_file()
-                      and digest(parked) == original_sha)
-        backup = safe(ROOT / 'backups/objects', original_sha)
-        if not use_parked and (not backup.is_file() or digest(backup) != original_sha):
-            raise RuntimeError('原件校验失败：' + entry['path'])
+        parked = safe(cn, prefix + 'original') if entry.get('switch') else None
+        use_parked = parked is not None and parked.is_file() and digest(parked) == original_sha
+        if not use_parked:
+            backup = safe(ROOT / 'backups/objects', original_sha)
+            if not backup.is_file() or digest(backup) != original_sha:
+                raise RuntimeError('原件校验失败：' + entry['path'])
     if target.is_file():
-        verified_move(target, patched, entry['patched'])
+        verified_move(target, safe(cn, prefix + 'patched'), entry['patched'])
     if original_sha:
         if use_parked:
             verified_move(parked, target, original_sha)
@@ -278,8 +315,10 @@ def save_json(path, value, compact=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix('.tmp')
     with tmp.open('w', encoding='utf-8', newline='\n') as f:
-        json.dump(value, f, ensure_ascii=False, indent=None if compact else 2,
-                  separators=(',', ':') if compact else None)
+        if compact:
+            f.write(json.dumps(value, ensure_ascii=False, separators=(',', ':')))
+        else:
+            json.dump(value, f, ensure_ascii=False, indent=2)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
@@ -402,8 +441,9 @@ def ensure_closed():
 
 def manifest(root):
     p = root / 'Persistent_Store/ss_win.mani'
+    payload = p.read_bytes()
     meta, rows = {}, {}
-    for line in p.read_text(encoding='utf-8-sig').splitlines():
+    for line in payload.decode('utf-8-sig').splitlines():
         if line.startswith('$'):
             k, _, v = line.partition(':')
             if k in ('$CLIENT_VER', '$GAME_VER', '$RES_VER'):
@@ -416,7 +456,7 @@ def manifest(root):
                 rows[bits[0]] = {'md5': bits[1].zfill(32).lower(), 'size': int(bits[2])}
     if not rows or len(meta) != 3:
         raise RuntimeError('资源清单格式变化或不完整。')
-    return meta, rows, digest(p)
+    return meta, rows, hashlib.sha256(payload).hexdigest()
 
 
 def layers(root, name):
@@ -568,9 +608,8 @@ def audit_official_bundles(cn, progress=False):
     _, rows, fingerprint = manifest(cn)
     missing, verified = [], {}
     candidates = collections.defaultdict(list)
-    cold_bytes = 0
     canonical_names = {os.path.normcase(name): name for name in rows}
-    # Directory enumeration supplies sizes/times without tens of thousands of
+    # Directory enumeration supplies sizes without tens of thousands of
     # separate existence/stat calls. digest still checks live identity/content.
     for folder in layers(cn, ''):
         try:
@@ -580,38 +619,33 @@ def audit_official_bundles(cn, progress=False):
                     row = rows.get(name)
                     if row is None or not entry.is_file():
                         continue
-                    st = entry.stat()
-                    if st.st_size != row['size']:
-                        continue
-                    path = folder / name
-                    candidates[name].append((path, st.st_mtime_ns))
+                    if entry.stat().st_size == row['size']:
+                        candidates[name].append(folder / name)
         except FileNotFoundError:
             continue
-    # Only candidates that may actually be read should select the parallel
-    # path. Unused shadow copies must not slow every warm scan down.
-    for name, paths in candidates.items():
-        for path, mtime in paths:
-            cached = (PERSISTENT_HASHES or {}).get(os.path.normcase(os.path.abspath(path)))
-            if (FORCE_FULL_HASHES or not cached or 'md5' not in cached[1]
-                    or cached[0][:2] != [rows[name]['size'], mtime]):
-                cold_bytes += rows[name]['size']
-                break
-            if cached[1]['md5'] == rows[name]['md5']:
-                break
-    def check(item):
-        name, row = item
-        for path, _ in candidates[name]:
-            if digest(path, 'md5') == row['md5']:
-                key = ('\\' + str(path.relative_to(cn)).replace('/', '\\')).encode('utf-8')
-                return name, key, row['md5'].encode('ascii')
-        return name, None, None
+    # Even files with unchanged sizes/mtimes may need a content read. Batch
+    # the work to overlap those reads without a separate future per file.
+    def check_batch(names):
+        checked = []
+        for name in names:
+            md5 = rows[name]['md5']
+            for path in candidates.get(name, ()):
+                if digest(path, 'md5') == md5:
+                    key = ('\\' + str(path.relative_to(cn)).replace('/', '\\')).encode('utf-8')
+                    checked.append((name, key, md5.encode('ascii')))
+                    break
+            else:
+                checked.append((name, None, None))
+        return checked
 
-    checked = io_map(check, rows.items()) if cold_bytes > 128 * 1024 ** 2 else map(check, rows.items())
-    for name, key, value in checked:
-        if key is None:
-            missing.append(name)
-        else:
-            verified[key] = value
+    names = list(rows)
+    batches = (names[i:i + 32] for i in range(0, len(names), 32))
+    for checked in io_map(check_batch, batches):
+        for name, key, value in checked:
+            if key is None:
+                missing.append(name)
+            else:
+                verified[key] = value
     if progress:
         print(f'官方资源校验 {len(rows)}/{len(rows)}', flush=True)
     return rows, fingerprint, missing, verified
@@ -622,7 +656,7 @@ def prepare_official_update(cn):
     print('核对全部官方资源包及更新索引……', flush=True)
     rows, fingerprint, missing, verified = audit_official_bundles(cn, progress=True)
     ensure_closed()
-    if manifest(cn)[2] != fingerprint:
+    if digest(cn / 'Persistent_Store/ss_win.mani') != fingerprint:
         raise RuntimeError('检查期间官方清单发生变化，请重试。')
     if missing:
         path = cn / 'prefs.dat'
@@ -662,13 +696,12 @@ def prepare_official_update(cn):
             if value.lower().zfill(32) != verified[key]:
                 line = key + b'|' + verified[key] + b'\n'
         output.append(line)
-    result = b''.join(output)
     for key, value in verified.items():
         if key not in seen:
-            if result and not result.endswith(b'\n'):
-                result += b'\n'
-            result += key + b'|' + value + b'\n'
-    write_client_bytes(path, result)
+            if output and not output[-1].endswith(b'\n'):
+                output.append(b'\n')
+            output.append(key + b'|' + value + b'\n')
+    write_client_bytes(path, b''.join(output))
     print(f'全部 {len(rows)} 个官方资源包及索引检查通过。', flush=True)
     if client_values(cn / 'prefs.dat').get('RESOURCE_SUPPLEMENT_MODE_ENABLE', '0') != '0':
         print('仍有待执行的资源补全，请先启动国服完成修复和更新。', flush=True)
@@ -706,36 +739,36 @@ def restore(cn, prepare_update=False):
     print('校验恢复备份……', flush=True)
     # Validate every backup before restoring any file.
     def check_backup(e):
-        if e['original']:
-            b = safe(ROOT / 'backups/objects', e['original'])
-            if not b.is_file() or digest(b) != e['original']:
-                raise RuntimeError('备份损坏，停止恢复：' + e['path'])
-    io_map(check_backup, state['entries'] + state.get('client_state', []))
+        b = safe(ROOT / 'backups/objects', e['original'])
+        if not b.is_file() or digest(b) != e['original']:
+            raise RuntimeError('备份损坏，停止恢复：' + e['path'])
+    snapshots = state.get('client_state', [])
+    backups = {e['original']: e for e in state['entries'] + snapshots if e['original']}
+    io_map(check_backup, backups.values())
     print('核对原件、切换副本与官方更新状态……', flush=True)
     _, current_rows, current_manifest = manifest(cn)
-    prefs_snapshot = next((e for e in state.get('client_state', []) if e['path'] == 'prefs.dat'), None)
+    prefs_snapshot = next((e for e in snapshots if e['path'] == 'prefs.dat'), None)
     old_prefs = client_values(safe(ROOT / 'backups/objects', prefs_snapshot['original'])) if prefs_snapshot else {}
     new_prefs = client_values(cn / 'prefs.dat')
     no_update = (current_manifest == state['fingerprints'][0] and prefs_snapshot
                  and old_prefs.get('LOCAL_BIN_DIFF_PATCH_RESOURCE_VERSION') == new_prefs.get('LOCAL_BIN_DIFF_PATCH_RESOURCE_VERSION')
                  and old_prefs.get('PACKAGE_TAGS') == new_prefs.get('PACKAGE_TAGS'))
-    # Finish interrupted two-rename switches before normal update recovery.
-    for e in state['entries']:
-        # Normal switches still have their live target. Resolve parked paths
-        # only for interrupted switches, where an original may need returning.
-        if not e.get('switch') or not e['original'] or safe(cn, e['path']).exists():
-            continue
-        parked = switch_slot(cn, e['path'], 'original')
-        if parked.is_file():
+    # Resolve all journal paths before the first move. Only an interrupted
+    # switch or a later update needs the extra pass against the latest manifest.
+    targets = [(e, safe(cn, e['path'])) for e in state['entries']]
+    missing = [(e, p) for e, p in targets if e['original'] and not p.exists()]
+    if missing:
+        for e, p in missing:
+            if not e.get('switch') or p.exists():
+                continue
+            parked = safe(cn, slot_prefix(e['path']) + 'original')
             row = current_rows.get(Path(e['path']).name)
-            matches_current = (row and parked.stat().st_size == row['size']
-                               and digest(parked, 'md5') == row['md5'])
-            if no_update or matches_current:
+            if parked.is_file() and (no_update or (row and parked.stat().st_size == row['size']
+                                                   and digest(parked, 'md5') == row['md5'])):
                 restore_entry(cn, e)
                 restored += 1
-    restored += recover_update_bases(cn, state)
-    for e in state['entries']:
-        p = safe(cn, e['path'])
+        restored += recover_update_bases(cn, state)
+    for e, p in targets:
         current = digest(p) if p.is_file() else None
         if current == e['patched']:
             restore_entry(cn, e)
@@ -744,20 +777,17 @@ def restore(cn, prepare_update=False):
             preserved.append(e['path'])
     # Return to the exact pre-replacement state, never regenerate client data.
     # A newer official update or a changed language package must be retained.
-    snapshots = state.get('client_state', [])
-    prefs_entry = next((e for e in snapshots if e['path'] == 'prefs.dat'), None)
-    before = client_values(safe(ROOT / 'backups/objects', prefs_entry['original'])) if prefs_entry else {}
     now = client_values(cn / 'prefs.dat')
     try:
         patch_not_advanced = (int(now.get('LOCAL_BIN_DIFF_PATCH_RESOURCE_VERSION', '0'))
-                              <= int(before.get('LOCAL_BIN_DIFF_PATCH_RESOURCE_VERSION', '0')))
+                              <= int(old_prefs.get('LOCAL_BIN_DIFF_PATCH_RESOURCE_VERSION', '0')))
     except ValueError:
         patch_not_advanced = False
     mani = cn / 'Persistent_Store/ss_win.mani'
     can_restore_state = (not preserved and snapshots
                          and now.get('RESOURCE_SUPPLEMENT_MODE_ENABLE', '0') == '0'
                          and mani.is_file() and digest(mani) == state['fingerprints'][0]
-                         and now.get('PACKAGE_TAGS') == before.get('PACKAGE_TAGS')
+                         and now.get('PACKAGE_TAGS') == old_prefs.get('PACKAGE_TAGS')
                          and patch_not_advanced)
     if can_restore_state:
         for e in snapshots:
@@ -1536,6 +1566,7 @@ def apply(cn, jp):
         if not verify(cn):
             raise RuntimeError('写入后的校验失败')
         state['complete'] = True
+        save_hash_cache(recovery_root=cn)
         save_json(STATE, state)
     except BaseException:
         restore(cn)
@@ -1568,7 +1599,7 @@ def main():
             configure_roots()
             return 0
         started = time.perf_counter()
-        load_hash_cache(full=args.full)
+        load_hash_cache(full=args.full, for_restore=args.action == 'restore')
         try:
             cn, jp = roots()
             if args.action != 'verify':
@@ -1577,6 +1608,7 @@ def main():
                 apply(cn, jp)
             elif args.action == 'restore':
                 restore(cn, prepare_update=True)
+                save_hash_cache(recovery_root=cn)
             elif args.action == 'verify':
                 if not verify(cn):
                     return 2
